@@ -7,7 +7,7 @@
 
 The `/health/ready` endpoint checks database connectivity, but the payment gateway integration has a broken API key after the swap (slot-sticky config drift). The gate passes because it only tests the database. Customers hit production and every checkout fails at payment.
 
-**Defence:** Add a `GET /health/checkout-dry-run` endpoint that validates payment gateway connectivity (auth token valid, test ping succeeds) without charging a card. Include this in T1's gate criteria. *Implementation note: If payment gateway dry-run is not feasible within scope, document this as a known limitation and add Azure Monitor alert on checkout failure rate as compensating control.*
+**Defence:** Add a `GET /health/checkout-dry-run` endpoint that validates payment gateway connectivity (auth token valid, test ping succeeds) without charging a card. Include this in health check's gate criteria. *Implementation note: If payment gateway dry-run is not feasible within scope, document this as a known limitation and add Azure Monitor alert on checkout failure rate as compensating control.*
 
 ---
 
