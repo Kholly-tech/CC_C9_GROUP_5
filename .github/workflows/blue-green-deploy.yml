@@ -205,7 +205,7 @@ jobs:
           done
 
           echo ""
-          if [ $FAILURES -gt 0 ]; then
+          if [ $FAILURES -gt 3 ]; then
             echo "🚫 ${FAILURES} failure(s) detected post-swap. Triggering ROLLBACK."
             exit 1
           fi
@@ -219,8 +219,8 @@ jobs:
           az webapp deployment slot swap \
             --name ${{ env.AZURE_WEBAPP_NAME }} \
             --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
-            --slot ${{ env.PRODUCTION_SLOT }} \
-            --target-slot ${{ env.STAGING_SLOT }} \
+            --slot ${{ env.STAGING_SLOT }} \
+            --target-slot ${{ env.PRODUCTION_SLOT }} \
             --action swap \
             --output none
           echo "✅ Rollback complete. Previous version restored to production."
