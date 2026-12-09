@@ -5,7 +5,7 @@
 # -----------------------------------------------------------------
 set -euo pipefail
 
-LOG="${1:-poll.log}"
+LOG="${1:-../evidences/zero-downtime-poll.log}"
 
 if [[ ! -f "$LOG" ]]; then
   echo "ERROR: $LOG not found" >&2
