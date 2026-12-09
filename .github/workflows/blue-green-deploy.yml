@@ -1,0 +1,231 @@
+name: Blue-Green Deploy — QuickTill
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      force_fail:
+        description: "Force health check failure (for rollback demo)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+env:
+  AZURE_WEBAPP_NAME: app-quicktill-qtgroup5
+  AZURE_RESOURCE_GROUP: rg-quicktill-prod
+  STAGING_SLOT: staging
+  PRODUCTION_SLOT: production
+  ACR_NAME: acrquicktillqtgroup5
+
+jobs:
+  # ================================================================
+  # JOB 1: Build image and deploy to STAGING (green) slot
+  # ================================================================
+  deploy-staging:
+    name: Deploy to Staging Slot
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set image tag
+        id: vars
+        run: echo "IMAGE_TAG=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+
+      - name: Login to Azure
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIAL }}
+
+      - name: Login to Azure Container Registry
+        run: |
+          az acr login --name ${{ env.ACR_NAME }}
+
+      - name: Build Docker image
+        run: |
+          docker build -t ${{ env.ACR_NAME }}.azurecr.io/quicktill:${{ steps.vars.outputs.IMAGE_TAG }} .
+
+      - name: Push image to ACR
+        run: |
+          docker push ${{ env.ACR_NAME }}.azurecr.io/quicktill:${{ steps.vars.outputs.IMAGE_TAG }}
+
+      - name: Deploy image to staging slot
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ env.AZURE_WEBAPP_NAME }}
+          slot-name: ${{ env.STAGING_SLOT }}
+          images: ${{ env.ACR_NAME }}.azurecr.io/quicktill:${{ steps.vars.outputs.IMAGE_TAG }}
+
+      - name: Logout from Azure
+        if: always()
+        run: az logout
+
+    # ================================================================
+  # JOB 2: Gate, Swap, and Verify
+  # ================================================================
+  swap-production:
+    name: Gate and Swap to Production
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    # This job only starts if deploy-staging succeeded
+
+    steps:
+      - name: Login to Azure
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIAL }}
+
+      # --- T15: HEALTH GATE (mandatory) ---
+      # ============================================================
+      # HEALTH GATE — This is the mandatory gate.
+      # Checks BOTH status code AND response body.
+      # If this fails, the job exits 1 and the swap NEVER runs.
+      # ============================================================
+      - name: "HEALTH GATE: Verify staging is ready for swap"
+        id: health_gate
+        run: |
+          set -euo pipefail
+          STAGING_URL="https://${{ env.AZURE_WEBAPP_NAME }}-${{ env.STAGING_SLOT }}.azurewebsites.net"
+          MAX_ATTEMPTS=10
+          INTERVAL=30
+
+          echo "Polling: ${STAGING_URL}/health/ready"
+          echo "Attempts: ${MAX_ATTEMPTS} x ${INTERVAL}s = $((MAX_ATTEMPTS * INTERVAL))s max wait"
+          echo ""
+
+          for i in $(seq 1 $MAX_ATTEMPTS); do
+            echo "--- Attempt ${i}/${MAX_ATTEMPTS} ---"
+
+            # Capture body and status separately
+            BODY=$(curl -s --max-time 10 "${STAGING_URL}/health/ready" || echo "")
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "${STAGING_URL}/health/ready" || echo "000")
+
+            echo "HTTP Status: ${STATUS}"
+            echo "Response Body: ${BODY}"
+
+            # Check 1: HTTP status must be 200
+            # Check 2: Body must contain "database":"up" (helath check criterion)
+            # Check 3: Body must contain "status":"ready" (helath check criterion)
+            if [ "$STATUS" = "200" ] && \
+               echo "$BODY" | grep -q '"database":"up"' && \
+               echo "$BODY" | grep -q '"status":"ready"'; then
+              echo ""
+              echo "✅ GATE PASSED: Staging is healthy and ready for swap."
+              exit 0
+            fi
+
+            echo "❌ Gate not yet satisfied — waiting ${INTERVAL}s..."
+            echo ""
+            sleep $INTERVAL
+          done
+
+          echo ""
+          echo "🚫 GATE FAILED: Staging did not pass health checks within $((MAX_ATTEMPTS * INTERVAL))s."
+          echo "🚫 Swap will NOT proceed. Production is untouched."
+          exit 1
+
+      # --- T16: SWAP WITH PREVIEW ---
+      - name: "SWAP: Preview swap (validate config transfer)"
+        run: |
+          set -euo pipefail
+          echo "Starting swap preview (applies production settings to staging without routing change)..."
+          az webapp deployment slot swap \
+            --name ${{ env.AZURE_WEBAPP_NAME }} \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
+            --slot ${{ env.STAGING_SLOT }} \
+            --target-slot ${{ env.PRODUCTION_SLOT }} \
+            --action preview \
+            --output none
+          echo "✅ Preview swap applied."
+
+      - name: "VERIFY: Post-preview health check"
+        run: |
+          set -euo pipefail
+          STAGING_URL="https://${{ env.AZURE_WEBAPP_NAME }}-${{ env.STAGING_SLOT }}.azurewebsites.net"
+          echo "Verifying staging still healthy with production settings applied..."
+
+          BODY=$(curl -s --max-time 10 "${STAGING_URL}/health/ready")
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "${STAGING_URL}/health/ready")
+
+          if [ "$STATUS" != "200" ] || ! echo "$BODY" | grep -q '"database":"up"'; then
+            echo "❌ Post-preview check failed. Cancelling swap preview."
+            az webapp deployment slot swap \
+              --name ${{ env.AZURE_WEBAPP_NAME }} \
+              --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
+              --slot ${{ env.STAGING_SLOT }} \
+              --target-slot ${{ env.PRODUCTION_SLOT }} \
+              --action reset \
+              --output none
+            exit 1
+          fi
+          echo "✅ Post-preview check passed. Proceeding to complete swap."
+
+      - name: "SWAP: Complete the swap (zero-downtime cutover)"
+        run: |
+          set -euo pipefail
+          echo "Completing swap: staging → production..."
+          az webapp deployment slot swap \
+            --name ${{ env.AZURE_WEBAPP_NAME }} \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
+            --slot ${{ env.STAGING_SLOT }} \
+            --target-slot ${{ env.PRODUCTION_SLOT }} \
+            --action swap \
+            --output none
+          echo "✅ Swap complete. Production now serves the new version."
+
+      # --- T16: POST-SWAP VERIFICATION + AUTO-ROLLBACK ---
+      - name: "VERIFY: Post-swap production health (5 min)"
+        id: post_swap
+        run: |
+          set -euo pipefail
+          PROD_URL="https://${{ env.AZURE_WEBAPP_NAME }}.azurewebsites.net"
+          MAX_CHECKS=10
+          INTERVAL=30
+
+          echo "Polling production health for $((MAX_CHECKS * INTERVAL))s..."
+          FAILURES=0
+
+          for i in $(seq 1 $MAX_CHECKS); do
+            BODY=$(curl -s --max-time 10 "${PROD_URL}/health/ready" || echo "")
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "${PROD_URL}/health/ready" || echo "000")
+
+            if [ "$STATUS" = "200" ] && echo "$BODY" | grep -q '"database":"up"'; then
+              echo "Check ${i}/${MAX_CHECKS}: ✅ healthy"
+            else
+              echo "Check ${i}/${MAX_CHECKS}: ❌ UNHEALTHY (status=$STATUS body=$BODY)"
+              FAILURES=$((FAILURES + 1))
+            fi
+
+            [ $i -lt $MAX_CHECKS ] && sleep $INTERVAL
+          done
+
+          echo ""
+          if [ $FAILURES -gt 0 ]; then
+            echo "🚫 ${FAILURES} failure(s) detected post-swap. Triggering ROLLBACK."
+            exit 1
+          fi
+          echo "✅ Post-swap verification passed. Zero unhealthy responses over 5 minutes."
+
+      - name: "ROLLBACK: Automatic reverse swap on failure"
+        if: failure() && steps.post_swap.outcome == 'failure'
+        run: |
+          set -euo pipefail
+          echo "🔄 ROLLBACK INITIATED: Reversing swap to restore previous production version..."
+          az webapp deployment slot swap \
+            --name ${{ env.AZURE_WEBAPP_NAME }} \
+            --resource-group ${{ env.AZURE_RESOURCE_GROUP }} \
+            --slot ${{ env.PRODUCTION_SLOT }} \
+            --target-slot ${{ env.STAGING_SLOT }} \
+            --action swap \
+            --output none
+          echo "✅ Rollback complete. Previous version restored to production."
+          echo "❌ PIPELINE FAILED: Deployment rolled back due to post-swap health check failure."
+
+      - name: Logout from Azure
+        if: always()
+        run: az logout

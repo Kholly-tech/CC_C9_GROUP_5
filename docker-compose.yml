@@ -1,0 +1,28 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: quicktill
+      POSTGRES_PASSWORD: quicktill
+      POSTGRES_DB: quicktill
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U quicktill"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  app:
+    build: .
+    environment:
+      DATABASE_URL: postgres://quicktill:quicktill@db:5432/quicktill
+      PORT: 8080
+      DB_POOL_MAX: 10
+      DB_POOL_HEALTH_MIN: 5
+      HEALTH_FORCE_FAIL: "false"
+    ports:
+      - "8081:8080"
+    depends_on:
+      db:
+        condition: service_healthy

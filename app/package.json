@@ -1,0 +1,17 @@
+{
+  "name": "quicktill",
+  "version": "1.0.0",
+  "description": "QuickTill checkout add-on — blue-green deployment capstone",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "echo \"No tests configured\" && exit 0"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "pg": "^8.11.5"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
