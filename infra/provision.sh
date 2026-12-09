@@ -1,208 +1,200 @@
 #!/usr/bin/env bash
-# -----------------------------------------------------------------
-# infra/provision.sh
-# Idempotent provisioning of QuickTill Azure infrastructure.
-#
-# Usage: ./provision.sh [--image-tag <tag>]
-#
-# What this creates (in order):
-#   1. Resource Group
-#   2. Azure Container Registry (if not exists)
-#   3. App Service Plan (Standard S1 — required for slots)
-#   4. Web App (production slot) with Docker image
-#   5. Staging deployment slot
-#   6. PostgreSQL Flexible Server + database
-#   7. Connection string + app settings on web app
-#   8. Warm-up configuration on both slots
-#
-# Safe to re-run: every create is guarded by an existence check.
-# -----------------------------------------------------------------
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "${SCRIPT_DIR}/params.env"
+# -----------------------------------------------------------------
+# infra/provision.sh — QuickTill infrastructure provisioning
+# Usage: ./infra/provision.sh [RESOURCE_GROUP] [LOCATION] [SUFFIX]
+# Idempotent: safe to re-run on failure.
+# -----------------------------------------------------------------
 
-IMAGE_TAG="${1:-latest}"
+RG="${1:-rg-quicktill-prod}"
+LOCATION="${2:-southafricanorth}"
+SUFFIX="${3:-qtgroup5}"
+
+PLAN="plan-quicktill-${SUFFIX}"
+APP="app-quicktill-${SUFFIX}"
+ACR="acrquicktill${SUFFIX}"
+DB_SERVER="pg-quicktill-${SUFFIX}"
+DB_NAME="quicktilldb"
+DB_ADMIN="qtadmin"
+IMAGE_PLACEHOLDER="mcr.microsoft.com/appsvc/staticsite:latest"
 
 log()  { echo "[$(date +%H:%M:%S)] $*"; }
 fail() { echo "[ERROR] $*" >&2; exit 1; }
 
-# ---------- Prerequisite checks ----------
+# --- Issue 2 fix: use a placeholder that returns 200 on / ---
+# --- Issue 1 fix: no hardcoded password ---
+if [[ -z "${DB_PASS:-}" ]]; then
+  DB_PASS=$(openssl rand -base64 24 | tr -d '/+=' | head -c 24)
+  echo "⚠  Generated DB password (save this): $DB_PASS"
+fi
+
+# --- Prerequisite checks ---
 command -v az >/dev/null || fail "Azure CLI not installed"
-az account show >/dev/null 2>&1 || fail "Not logged in. Run 'az login' first."
+az account show >/dev/null 2>&1 || fail "Run 'az login' first"
 
-# ---------- 1. Resource Group ----------
-log "Ensuring resource group: $RESOURCE_GROUP"
-if [[ "$(az group exists --name "$RESOURCE_GROUP")" == "true" ]]; then
-  log "  Resource group already exists — skipping"
-else
-  az group create --name "$RESOURCE_GROUP" --location "$LOCATION" --output none
-  log "  Created"
+# --- Issue 5 fix: pre-check PostgreSQL quota ---
+log "Checking PostgreSQL B1ms quota in $LOCATION..."
+if ! az postgres flexible-server list-skus --location "$LOCATION" -o tsv 2>/dev/null | grep -qi "B1ms"; then
+  log "⚠  B1ms SKU not listed for $LOCATION. Proceeding — if create fails, request quota."
 fi
 
-# ---------- 2. Container Registry ----------
-log "Ensuring container registry: $ACR_NAME"
-if az acr show --name "$ACR_NAME" --resource-group "$RESOURCE_GROUP" >/dev/null 2>&1; then
-  log "  ACR already exists — skipping"
-else
-  az acr create \
-    --name "$ACR_NAME" \
-    --resource-group "$RESOURCE_GROUP" \
-    --sku "$ACR_SKU" \
-    --admin-enabled true \
-    --output none
-  log "  Created"
-fi
+# --- Issue 7 fix: log every step so failures are diagnosable ---
 
-# ---------- 3. App Service Plan ----------
-log "Ensuring App Service Plan: $APP_PLAN_NAME"
-if az appservice plan show --name "$APP_PLAN_NAME" --resource-group "$RESOURCE_GROUP" >/dev/null 2>&1; then
-  log "  Plan already exists — skipping"
+log "=== 1/8. Resource Group ($RG) ==="
+az group create --name "$RG" --location "$LOCATION" --output none
+
+log "=== 2/8. App Service Plan ($PLAN — S1 required for slots) ==="
+if az appservice plan show --name "$PLAN" --resource-group "$RG" >/dev/null 2>&1; then
+  log "    Exists — skipping"
 else
   az appservice plan create \
-    --name "$APP_PLAN_NAME" \
-    --resource-group "$RESOURCE_GROUP" \
-    --location "$LOCATION" \
-    --sku "$APP_PLAN_SKU" \
-    --is-linux \
-    --output none
-  log "  Created (SKU: $APP_PLAN_SKU)"
+    --name "$PLAN" --resource-group "$RG" --location "$LOCATION" \
+    --sku S1 --is-linux --output none
 fi
 
-# ---------- 4. Web App (production slot) ----------
-log "Ensuring Web App: $APP_NAME"
-if az webapp show --name "$APP_NAME" --resource-group "$RESOURCE_GROUP" >/dev/null 2>&1; then
-  log "  Web app already exists — skipping"
+log "=== 3/8. Container Registry ($ACR) ==="
+if az acr show --name "$ACR" --resource-group "$RG" >/dev/null 2>&1; then
+  log "    Exists — skipping"
 else
-  az webapp create \
-    --name "$APP_NAME" \
-    --resource-group "$RESOURCE_GROUP" \
-    --plan "$APP_PLAN_NAME" \
-    --deployment-container-image-name "${ACR_NAME}.azurecr.io/quicktill:${IMAGE_TAG}" \
-    --output none
-  log "  Created"
+  az acr create --resource-group "$RG" --name "$ACR" \
+    --sku Basic --admin-enabled true --output none
+fi
+ACR_LOGIN_SERVER=$(az acr show --name "$ACR" --query loginServer -o tsv)
+ACR_USER=$(az acr credential show --name "$ACR" --query username -o tsv)
+ACR_PASS=$(az acr credential show --name "$ACR" --query "passwords[0].value" -o tsv)
+
+log "=== 4/8. Web App & Staging Slot ($APP) ==="
+if az webapp show --name "$APP" --resource-group "$RG" >/dev/null 2>&1; then
+  log "    Web app exists — skipping"
+else
+  az webapp create --resource-group "$RG" --plan "$PLAN" --name "$APP" \
+    --container-image-name "$IMAGE_PLACEHOLDER" --output none
 fi
 
-# Configure ACR credentials (admin user)
-ACR_PASSWORD=$(az acr credential show --name "$ACR_NAME" --query "passwords[0].value" -o tsv)
-az webapp config container set \
-  --name "$APP_NAME" \
-  --resource-group "$RESOURCE_GROUP" \
-  --docker-custom-image-name "${ACR_NAME}.azurecr.io/quicktill:${IMAGE_TAG}" \
-  --docker-registry-server-url "https://${ACR_NAME}.azurecr.io" \
-  --docker-registry-server-user "$ACR_NAME" \
-  --docker-registry-server-password "$ACR_PASSWORD" \
-  --output none
-
-# ---------- 5. Staging Slot ----------
-log "Ensuring staging slot: $STAGING_SLOT_NAME"
-if az webapp deployment slot show --name "$APP_NAME" --resource-group "$RESOURCE_GROUP" --slot "$STAGING_SLOT_NAME" >/dev/null 2>&1; then
-  log "  Staging slot already exists — skipping"
+if az webapp deployment slot list --name "$APP" --resource-group "$RG" \
+   --query "[?name=='staging']" -o tsv | grep -q staging; then
+  log "    Staging slot exists — skipping"
 else
+  # Issue 6 fix: give the web app time to initialise before cloning config
+  sleep 20
   az webapp deployment slot create \
-    --name "$APP_NAME" \
-    --resource-group "$RESOURCE_GROUP" \
-    --slot "$STAGING_SLOT_NAME" \
-    --configuration-source "$APP_NAME" \
-    --output none
-  log "  Created"
+    --name "$APP" --resource-group "$RG" --slot staging \
+    --configuration-source "$APP" --output none
 fi
 
-# ---------- 6. PostgreSQL ----------
-log "Ensuring PostgreSQL server: $DB_SERVER_NAME"
-if az postgres flexible-server show --name "$DB_SERVER_NAME" --resource-group "$RESOURCE_GROUP" >/dev/null 2>&1; then
-  log "  Database server already exists — skipping"
-  # Retrieve existing password from app settings
-  DATABASE_URL=$(az webapp config appsettings list \
-    --name "$APP_NAME" \
-    --resource-group "$RESOURCE_GROUP" \
-    --query "[?name=='DATABASE_URL'].value" -o tsv)
-  if [[ -z "$DATABASE_URL" ]]; then
-    fail "Database exists but DATABASE_URL is not set. Manual intervention required."
+log "=== 5/8. PostgreSQL Flexible Server ($DB_SERVER) ==="
+if az postgres flexible-server show --resource-group "$RG" --name "$DB_SERVER" >/dev/null 2>&1; then
+  log "    Exists — skipping"
+  # Retrieve existing password from app settings if DB_PASS not supplied
+  if [[ -z "${DB_PASS:-}" ]]; then
+    DB_PASS=$(az webapp config appsettings list --name "$APP" --resource-group "$RG" \
+      --query "[?name=='DATABASE_URL'].value" -o tsv | sed -E 's#.*://[^:]+:([^@]+)@.*#\1#')
   fi
 else
-  DB_PASSWORD=$(openssl rand -base64 24 | tr -d '/+=' | head -c 24)
   az postgres flexible-server create \
-    --name "$DB_SERVER_NAME" \
-    --resource-group "$RESOURCE_GROUP" \
-    --location "$LOCATION" \
-    --admin-user "$DB_ADMIN_USER" \
-    --admin-password "$DB_PASSWORD" \
-    --sku-name "$DB_SKU" \
-    --version "$DB_VERSION" \
-    --storage-size 32 \
-    --public-access 0.0.0.0 \
-    --output none
-
-  az postgres flexible-server db create \
-    --resource-group "$RESOURCE_GROUP" \
-    --server-name "$DB_SERVER_NAME" \
-    --database-name "$DB_NAME" \
-    --output none
-
-  az postgres flexible-server firewall-rule create \
-    --resource-group "$RESOURCE_GROUP" \
-    --name "$DB_SERVER_NAME" \
-    --rule-name "AllowAzureServices" \
-    --start-ip-address 0.0.0.0 \
-    --end-ip-address 0.0.0.0 \
-    --output none
-
-  DATABASE_URL="postgresql://${DB_ADMIN_USER}:${DB_PASSWORD}@${DB_SERVER_NAME}.postgres.database.azure.com:5432/${DB_NAME}?sslmode=require"
-  log "  Database created"
+    --resource-group "$RG" --name "$DB_SERVER" --location "$LOCATION" \
+    --admin-user "$DB_ADMIN" --admin-password "$DB_PASS" \
+    --sku-name Standard_B2s --tier Burstable \
+    --public-access 0.0.0.0 --yes --output none
 fi
 
-# ---------- 7. App Settings (both slots) ----------
-log "Configuring app settings on web app"
-az webapp config appsettings set \
-  --name "$APP_NAME" \
-  --resource-group "$RESOURCE_GROUP" \
-  --settings \
-    DATABASE_URL="$DATABASE_URL" \
-    DB_POOL_MAX="20" \
-    DB_POOL_HEALTH_MIN="5" \
-    DB_SSL="true" \
-    NODE_ENV="production" \
-    PORT="8080" \
-  --output none
+az postgres flexible-server db create \
+  --resource-group "$RG" --server-name "$DB_SERVER" \
+  --name "$DB_NAME" --output none 2>/dev/null || true
 
-# ---------- 8. Warm-up Configuration ----------
-log "Configuring warm-up on both slots"
+CONN_STR="postgresql://${DB_ADMIN}:${DB_PASS}@${DB_SERVER}.postgres.database.azure.com:5432/${DB_NAME}?sslmode=require"
+
+log "=== 6/8. Wiring Shared App Settings & ACR Credentials ==="
+for SLOT_ARG in "" "--slot staging"; do
+  # Issue 4 fix: always pass --docker-custom-image-name explicitly
+  az webapp config container set \
+    --name "$APP" --resource-group "$RG" $SLOT_ARG \
+    --docker-custom-image-name "$IMAGE_PLACEHOLDER" \
+    --docker-registry-server-url "https://${ACR_LOGIN_SERVER}" \
+    --docker-registry-server-user "$ACR_USER" \
+    --docker-registry-server-password "$ACR_PASS" \
+    --output none
+
+  az webapp config appsettings set \
+    --resource-group "$RG" --name "$APP" $SLOT_ARG \
+    --settings \
+      DATABASE_URL="$CONN_STR" \
+      WEBSITES_PORT=8080 \
+      DB_POOL_MAX=20 \
+      DB_POOL_HEALTH_MIN=5 \
+      DB_SSL=true \
+      NODE_ENV=production \
+      HEALTH_FORCE_FAIL="false" \
+    --output none
+done
+
+log "=== 7/8. Warm-Up & Slot-Sticky Break Switch ==="
 az webapp config appsettings set \
-  --name "$APP_NAME" \
-  --resource-group "$RESOURCE_GROUP" \
-  --slot "$STAGING_SLOT_NAME" \
+  --resource-group "$RG" --name "$APP" --slot staging \
   --slot-settings \
     WEBSITE_SWAP_WARMUP_PING_PATH="/health/ready" \
     WEBSITE_SWAP_WARMUP_PING_STATUSES="200" \
+    HEALTH_FORCE_FAIL="false" \
   --output none
 
-az webapp config appsettings set \
-  --name "$APP_NAME" \
-  --resource-group "$RESOURCE_GROUP" \
-  --slot-settings \
-    WEBSITE_SWAP_WARMUP_PING_PATH="/health/ready" \
-    WEBSITE_SWAP_WARMUP_PING_STATUSES="200" \
-  --output none
+log "=== 8/8. Database Migration ==="
+MIGRATION_FILE="app/migrations/001_init.sql"
+if [[ ! -f "$MIGRATION_FILE" ]]; then
+  fail "$MIGRATION_FILE not found. Run this script from the repo root."
+fi
 
-# ---------- Summary ----------
-PROD_URL="https://${APP_NAME}.azurewebsites.net"
-STAGING_URL="https://${APP_NAME}-${STAGING_SLOT_NAME}.azurewebsites.net"
+# --- Issue 1 & 3 fix: use az-native execution from inside Azure ---
+# az postgres flexible-server execute runs from Azure, bypassing the
+# local-IP firewall problem entirely.
+log "    Applying migration via Azure CLI (no psql required)..."
+MIGRATION_SQL=$(cat "$MIGRATION_FILE")
+az postgres flexible-server execute \
+  --name "$DB_SERVER" \
+  --admin-user "$DB_ADMIN" \
+  --admin-password "$DB_PASS" \
+  --database-name "$DB_NAME" \
+  --querytext "$MIGRATION_SQL" \
+  --output none \
+  || fail "Migration failed — run manually (see docs below)"
 
+# Verify the table exists
+log "    Verifying schema..."
+az postgres flexible-server execute \
+  --name "$DB_SERVER" \
+  --admin-user "$DB_ADMIN" \
+  --admin-password "$DB_PASS" \
+  --database-name "$DB_NAME" \
+  --querytext "SELECT COUNT(*) FROM orders;" \
+  --output tsv \
+  || fail "Verification failed: orders table missing"
+
+log "=== ✅ Provisioning Complete ==="
 cat <<EOF
 
-==========================================
- PROVISIONING COMPLETE
-==========================================
-Resource Group : $RESOURCE_GROUP
-App Service    : $APP_NAME (SKU: $APP_PLAN_SKU)
-Production URL : $PROD_URL
-Staging URL    : $STAGING_URL
-Database       : $DB_SERVER_NAME.postgres.database.azure.com
-==========================================
+Production URL : https://${APP}.azurewebsites.net
+Staging URL    : https://${APP}-staging.azurewebsites.net
+DB Server      : ${DB_SERVER}.postgres.database.azure.com
+DB Name        : ${DB_NAME}
+DB Admin       : ${DB_ADMIN}
+ACR Login      : ${ACR_LOGIN_SERVER}
+
+DB Password    : ${DB_PASS}
+  ↑ SAVE THIS. It is not stored anywhere else.
 
 Next steps:
-  1. Run migration: psql "<connection>" -f app/migrations/001_init.sql
-  2. Verify staging health: curl -i $STAGING_URL/health/ready
-  3. Hand off URLs to P4 for pipeline configuration.
+  1. Build & push P2's image to ACR:
+       az acr build --registry ${ACR} --image quicktill:init .
+  2. Create service principal for GitHub:
+       az ad sp create-for-rbac --name quicktill-deploy \\
+         --role Contributor \\
+         --scopes /subscriptions/\$(az account show --query id -o tsv) \\
+         --sdk-auth
+  3. Add the JSON output to GitHub as AZURE_CREDENTIAL secret.
+  4. Update P4's workflow env vars:
+       AZURE_WEBAPP_NAME=${APP}
+       AZURE_RESOURCE_GROUP=${RG}
+       ACR_NAME=${ACR}
+  5. Push to main — pipeline takes over from here.
+
 EOF

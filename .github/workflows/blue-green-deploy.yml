@@ -15,11 +15,11 @@ on:
           - "true"
 
 env:
-  AZURE_WEBAPP_NAME: quicktill-app
+  AZURE_WEBAPP_NAME: app-quicktill-qtgroup5
   AZURE_RESOURCE_GROUP: rg-quicktill-prod
   STAGING_SLOT: staging
   PRODUCTION_SLOT: production
-  ACR_NAME: quicktillregistry
+  ACR_NAME: acrquicktillqtgroup5
 
 jobs:
   # ================================================================
@@ -40,7 +40,7 @@ jobs:
       - name: Login to Azure
         uses: azure/login@v2
         with:
-          creds: ${{ secrets.AZURE_CREDENTIALS }}
+          creds: ${{ secrets.AZURE_CREDENTIAL }}
 
       - name: Login to Azure Container Registry
         run: |
@@ -78,7 +78,7 @@ jobs:
       - name: Login to Azure
         uses: azure/login@v2
         with:
-          creds: ${{ secrets.AZURE_CREDENTIALS }}
+          creds: ${{ secrets.AZURE_CREDENTIAL }}
 
       # --- T15: HEALTH GATE (mandatory) ---
       # ============================================================

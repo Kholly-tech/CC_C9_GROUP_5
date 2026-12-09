@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: quicktill
       POSTGRES_DB: quicktill
     ports:
-      - "5432:5432"
+      - "5433:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U quicktill"]
       interval: 5s
@@ -22,7 +22,7 @@ services:
       DB_POOL_HEALTH_MIN: 5
       HEALTH_FORCE_FAIL: "false"
     ports:
-      - "8080:8080"
+      - "8081:8080"
     depends_on:
       db:
         condition: service_healthy
