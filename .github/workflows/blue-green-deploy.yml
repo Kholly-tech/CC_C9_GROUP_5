@@ -2,7 +2,15 @@ name: Blue-Green Deploy — QuickTill
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+    paths:
+      - 'app/**'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'app/**'
   workflow_dispatch:
     inputs:
       force_fail:
